@@ -1,0 +1,487 @@
+---
+title: "ChoudoirLab_Analysis_Pipeline"
+author: "Isabella Borrero"
+date: "2026-01-20"
+output: html_document
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+library(MiscMetabar) #add on to phyloseq, curation, figure generation
+library(DESeq2) #VST transformatio, mean-variance modeling
+library(phyloseq) #ps object, alpha and beta statistics
+library(microbiome) #clr transformation, permanova 
+library(vegan) #permanova, anova, hypothesis test
+library(ggrepel) #complex figure, add on to ggplot
+library(glmGamPoi) #linear regression, LASSO
+library(knitr) #tables and charts
+library(kableExtra) #tables and charts
+library(gridExtra)#tables and charts
+library(ggplot2)#tables and charts, figures
+library(scales) #tables and charts and figures
+library(philr) #PhILR transformation, tree visualization, hypothesis testing
+library(ape) #tree creation and testing 
+library(Biostrings) #figure creation and labeling
+library(glmnet) #linear regression, LASSO
+library(ggtree) #tree figures
+library(patchwork) #figure and charts organization
+library(readxl) #for creating nice pdfs from markdown
+library(readr)  #for creating nice pdfs from markdown
+```
+
+# **Preprocessing**
+
+This script assumes that the DADA2 and decontam processes are already
+completed, and your data has been put into a phyloseq object.
+
+## **Curation with MUMU**
+
+In order to run MUMU/LULU you need to have VSearch installed and have
+the path to the Vsearch executionable on hand. Visit
+<https://github.com/frederic-mahe/mumu> for instructions.
+
+```{r Preprocessing MuMu}
+#swap out ps with the name of your phyloseq object
+#vsearch path and mumu path also need to be changed
+
+MUMU <- mumu_pq(
+  physeq = ps,
+  nproc = 4,
+  id = 0.99,
+  vsearchpath = "/opt/homebrew/bin/vsearch",
+  mumupath = "/Users/isabellaborrero/Desktop/MB588_Microbiome_Analysis/mumu/mumu",
+  verbose = TRUE,
+  clean_pq = TRUE,
+  keep_temporary_files = FALSE
+)
+
+ps.mumu <- MUMU$new_physeq #extract the mumu curated ps object
+ps.mumu #call your ps object, compare total ASVs to the old ps, how many did it
+#pull out? 
+```
+
+## **Filtering**
+
+Once you've done initial curation and cleaning steps, you can optionally
+do filtering steps to trim out noise (rare taxa, tail end ASVs
+contributing to data skew, this can help with variance and distribution
+issues down the line).
+
+```{r Filtering}
+#Remove chloroplast and mitochondria reads
+ps.mumu %>%
+  phyloseq::subset_taxa(Order != "Chloroplast") %>%
+  phyloseq::subset_taxa(Family != "Mitochondria") 
+
+#Prevalence filter
+#Keeps ASVs with non-zero counts in ast least 2 samples, drops the rest,
+#change this based on your data, takes reps per treatment into account
+ps.mumu <- filter_taxa(ps.mumu, function(x) sum(x > 0) >= 2, prune = TRUE)
+
+
+#Abundance filter 
+#based on number of reads (has to be done before converting to relative abundance)
+keep_total <- taxa_sums(ps.mumu) >= 25
+ps.mumu <- prune_taxa(keep_total, ps.mumu)
+```
+
+Library size can be an initial "tea leaves" check to determine if any
+samples should be dropped before moving to assumptions testing and
+transformation.
+
+```{r see-depths, echo=TRUE}
+#Code adapted from decontam tutorial 
+#the number of reads) in each sample, colored by Soil treatment type
+df <- as.data.frame(sample_data(ps.mumu)) 
+df$LibrarySize <- sample_sums(ps.mumu)
+df <- df[order(df$LibrarySize),]
+df$Index <- seq(nrow(df))
+
+Depths <- ggplot(data=df, aes(x=Index, y=LibrarySize, color=Soil)) + geom_point() + geom_text(aes(label = ID), vjust = 2.5, size = 2)
+Depths
+
+#Library Size Descriptive Statistics (old stats written alongside as example)
+min(df$LibrarySize) #112538 unfiltered #109149 ps.mumu.p1
+
+max(df$LibrarySize) #616446 unfiltered #584899 ps.mumu.p1
+
+mean(df$LibrarySize) #261008.9 unfiltered #253742.8 ps.mumu.p1
+
+range(df$LibrarySize) #112538 616446 unfiltered #109149 584899 ps.mumu.p1
+
+
+#Combine descriptive statistics into a nice table
+summary_stats <- data.frame(
+  min = min(df$LibrarySize),
+  max = max(df$LibrarySize),
+  range = max(df$LibrarySize) - min(df$LibrarySize),
+  mean = mean(df$LibrarySize),
+  median = median(df$LibrarySize)
+)
+
+summary_stats 
+
+sample_table <- df[, c("Pot_ID", "LibrarySize")] #change this based on your data
+sample_table <- sample_table[order(sample_table$LibrarySize), ]
+rownames(sample_table) <- NULL
+
+sample_kable <- sample_table %>%
+  kable(format = "html", caption = "Sample Library Size ") %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"))
+```
+
+Are there any samples that have very low library sizes or very high?
+Take note of them before continueing with variance and distribution
+testing. If transformations aren't working well, can you justify the
+removal of the sample? Does that fix the transformation?
+
+# **Assumptions Testing: Comparing VST and CLR transformations**
+
+Looking at the raw count variance and distribution as a baseline to
+compare to.
+
+## Raw
+
+```{r}
+
+Meta <- sample_data(ps.mumu)
+sample_data(ps.mumu)$Trt <- factor(sample_data(ps.mumu)$Trt) 
+#any variable that will be tested, or put in your anova model should first be 
+#converted to a factor, use str(df) to check the class of all columns 
+
+
+#build DESeq2 object on raw counts
+
+#expected mean counts for each ASV should be modeled as a function of treatmen
+ps_ds <- phyloseq::phyloseq_to_deseq2(ps.mumu, ~Trt) 
+
+
+ps_ds <- DESeq2::estimateSizeFactors(ps_ds)
+ps_ds <- DESeq2::estimateDispersions(ps_ds, fitType = "parametric") 
+#use ?DESeq2 to see documentaiton on the different fitTypes 
+
+#dispersion plot 
+DESeq2::plotDispEsts(ps_ds)
+
+#mean–variance plot 
+raw_counts <- as(otu_table(ps.mumu), "matrix")
+if (!taxa_are_rows(ps.mumu)) {
+    raw_counts <- t(raw_counts)
+}
+
+Raw.MV <- psadd::plot_mv(ps.mumu, 
+                    log = TRUE, 
+                    title = "Raw Mean-Variance (log-scaled) Plot ") +
+  theme_bw(base_size = 16) + 
+  theme(
+    panel.border = element_rect(color = "black", fill = NA, size = 1),
+    axis.title = element_text(size = 18, face = "bold"),
+    axis.text  = element_text(size = 14),
+    plot.title = element_text(size = 20, face = "bold"),
+    legend.title = element_text(size = 16, face = "bold"),
+    legend.text = element_text(size = 14)
+  )
+Raw.MV
+
+Raw_OTU <- t(otu_table(ps.mumu))
+
+raw_means <- rowMeans(raw_counts)
+raw_vars  <- apply(raw_counts, 1, var)
+
+#mean-variance correlation test and dispersion ratio
+cor.test(raw_means, raw_vars, method = "spearman")
+dispersion_ratio <- raw_vars / raw_means
+summary(dispersion_ratio)
+```
+
+## VST
+
+```{r}
+ps_vst <- ps.mumu
+vst<-DESeq2::getVarianceStabilizedData(ps_ds)
+phyloseq::otu_table(ps_vst) <- phyloseq::otu_table(vst, taxa_are_rows = TRUE)
+ps_vst
+vst_mat <- as(otu_table(ps_vst), "matrix")
+if (!taxa_are_rows(ps_vst)) {
+  vst_mat <- t(vst_mat)
+}
+
+
+#mean variance 
+VST.MV <- psadd::plot_mv(ps_vst, 
+                    log = FALSE, 
+                    title = "VST Mean-Variance Plot") +
+  theme_bw(base_size = 16) + 
+  theme(
+    panel.border = element_rect(color = "black", fill = NA, size = 1),
+    axis.title = element_text(size = 18, face = "bold"),
+    axis.text  = element_text(size = 14),
+    plot.title = element_text(size = 20, face = "bold"),
+    legend.title = element_text(size = 16, face = "bold"),
+    legend.text = element_text(size = 14)
+  )
+VST.MV
+
+
+vst_means <- rowMeans(vst)
+vst_vars  <- apply(vst, 1, var)
+range(vst_vars)
+range(vst_means)
+
+cor.test(vst_means, vst_vars, method = "spearman")
+```
+
+## CLR
+
+```{r}
+ps_clr <- microbiome::transform(ps.mumu, "clr")
+clr_mat <- as(otu_table(ps_clr), "matrix")
+if (!taxa_are_rows(ps_clr)) {
+  clr_mat <- t(clr_mat)
+}
+
+#mean-variance
+CLR.MV <- psadd::plot_mv(ps_clr, 
+                    log = FALSE, 
+                    title = "CLR Mean-Variance Plot") +
+  theme_bw(base_size = 16) + 
+  theme(
+    panel.border = element_rect(color = "black", fill = NA, size = 1),
+    axis.title = element_text(size = 18, face = "bold"),
+    axis.text  = element_text(size = 14),
+    plot.title = element_text(size = 20, face = "bold"),
+    legend.title = element_text(size = 16, face = "bold"),
+    legend.text = element_text(size = 14)
+  )
+CLR.MV
+
+clr_means <- rowMeans(clr_mat)
+clr_vars  <- apply(clr_mat, 1, var)
+
+#correlation test
+cor.test(clr_means, clr_vars, method = "spearman")
+range(clr_vars)
+range(clr_means)
+
+df <- data.frame(
+  mean = clr_means,
+  variance = clr_vars
+)
+
+ggplot(df, aes(x = mean, y = variance)) +
+  geom_point(size = 2) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 1.2) +
+  theme_bw() +
+  labs(
+    x = "CLR Mean",
+    y = "CLR Variance",
+    title = "Mean–Variance Relationship (CLR Transformed)"
+  )
+```
+
+## Compare the transformations.
+
+Example analysis:
+
+The raw count data showed extreme over dispersion consistent with a
+negative binomial mean–variance relationship. It had a mean dispersion
+ratio of approximately 1444. Mean–variance dependence was also strong,
+as indicated by a significant Spearman correlation (rho = 0.98, p \<
+0.001). After VST transformation, mean–variance dependence persisted
+(Spearman rho = 0.81, p \< 0.001). CLR-transformed data showed similar
+mean–variance dependence to the VST data, with a Spearman correlation of
+rho = 0.88, p \<0.0001. The dispersion ratio wasn't calculated, since
+the clr and vst transformation generated some negative mean ASV values,
+which would've resulted in false "negative" dispersion ratios.
+
+VST variance stabilization is best for doing linear regression work,
+LASSOs, modeling etc. CLR is best for ordination, and running statistics
+on the distance matrix.
+
+# Beta Diversity
+
+## Ordination and PERMANOVA Assumptions
+
+There are many options for getting distance matrix's once you've
+transformed your data.
+
+Before ordination, check the descriptive stats of your otu table
+
+```{r}
+OTU <- data.frame(otu_table(ps_vst)) #or ps_clr
+
+any(OTU < 0)  # any zeros?
+min(OTU); max(OTU)  # any negatives? 
+
+#Pick a distance metric that best fits your data
+```
+
+```{r}
+OTU <- t(as.matrix(OTU))
+OTU_d <- vegan::vegdist(OTU, method="euclidean") #Euclidean best for CLR, can
+#be used for VST, other metrics might fit VST best 
+
+
+#PermANOVA assumption test, spread/ dispersion of data points around group 
+#centroid is similar across groups 
+#if violated, significant p could reflect heterogeneous variance (dispersion) 
+#rather than a true shift in the average community composition
+
+anova(vegan::betadisper(OTU_d, sam$Trt))
+
+bd <- betadisper(OTU_d, sam$Trt)
+
+# pairwise tests
+TukeyHSD(bd)
+boxplot(bd, xlab="Treatment", ylab="Distance to centroid")
+
+#You need to test beta dispersion for any varaible you'd put in your ANOVA
+#model 
+```
+
+## PERMANOVA
+
+```{r}
+sam <- data.frame(sample_data(ps_clr))
+sam$Trt <- as.factor(sam$Trt)
+
+#Running the Permanova on ps_clr
+otu.rrpp <- RRPP::lm.rrpp(
+  OTU ~ Trt,
+  data = sam,
+  SS.type = "III",
+  print.progress = FALSE,
+  seed = "random",
+  iter = 999
+)
+```
+
+```{r}
+anova(otu.rrpp, effect.type = "F", 
+      error = c("Residuals")) #ran this as a CRD, so treatment denom would be 
+      #residuals, check to confirm for your data 
+
+#pairwise differences in centroids 
+Pairwise_Trt <- RRPP::pairwise(otu.rrpp, groups = sam$Trt)
+summary(Pairwise_Trt)
+```
+
+### Bonus: Good color pallet to use for ordination plots
+
+```{r}
+okabe_ito <- c(
+  "#E69F00", "#56B4E9", "#009E73", "#F0E442",
+  "#0072B2", "#D55E00", "#CC79A7", "#000000"
+)
+
+```
+
+# **Alpha Diversity** 
+
+```{r Generate Alpha df}
+#Phyloseq can generate alpha diversity scores for your data
+
+Alpha <- phyloseq::estimate_richness(ps.mumu, split=TRUE, measures=c("InvSimpson", "Shannon", "Simpson"))
+
+head(Alpha)
+
+```
+
+```{r Merge Data}
+Alpha <- tibble::rownames_to_column(Alpha) 
+# phyloseq adds an "X" to sample names that start with numbers - replace rownames
+names_a <- rownames(sam)
+rownames(Alpha) <- names_a
+
+# merge alpha  into sample data 
+sam_a <- merge(sam, Alpha, by="row.names") |>
+          tibble::column_to_rownames(var = "Row.names")
+sam_a[1,]
+```
+
+```{r}
+#Creating the models, these are simple CRD models, these formuals will change dependant
+# on your experimental design 
+mod_simp <- lm(Simpson ~ Trt, data = sam_a)
+mod_shan <- lm(Shannon ~ Trt, data = sam_a)
+mod_inver <- lm( InvSimpson ~ Trt, data = sam_a)
+```
+
+## Testing Assumptions
+
+### Normal distribution testing
+
+```{r}
+#normality of resiudals
+ggResidpanel::resid_panel(mod_shan, plots=c("resid", "qq"))
+ggResidpanel::resid_panel(mod_simp, plots=c("resid", "qq"))
+ggResidpanel::resid_panel(mod_inver, plots=c("resid", "qq"))
+
+res_shan  <- residuals(mod_shan)
+res_simp  <- residuals(mod_simp)
+res_inver <- residuals(mod_inver)
+
+shapiro.test(res_shan)
+shapiro.test(res_simp)
+shapiro.test(res_inver)
+```
+
+### Homogeneity of Variance Testing
+
+```{r}
+
+leveneTest(Shannon ~ Trt, data = sam_a)
+
+leveneTest(Simpson ~ Trt, data = sam_a)
+
+leveneTest(InvSimpson ~ Trt, data = sam_a)
+
+```
+
+What if normality or variance fails? You can either transform the data,
+or use non-parametric tests. Use your residual plots to determinewhat
+transformation is best. Residual plot patterns can suggest which
+transformation type to use; for example, a funnel-shaped
+residuals-vs-fitted plot can be improved by a log or square-root
+transformation. You can look up residual plot patterns online, there are
+textbooks that describe what pattern fits what type of transformation.
+
+## **Kruskal Wallace and One-Way Anova Tests**
+
+```{r}
+kruskal.test(Shannon ~ Trt, data = sam_a)
+kruskal.test(Simpson ~ Trt, data = sam_a)
+kruskal.test(InvSimpson ~ Trt, data = sam_a)
+
+anova(mod_shan)
+anova(mod_inver)
+anova(mod_simp)
+```
+
+Notes on using ANOVA in R: anova, ANOVA, Anova, and aov are all "anova"
+calls that originate from different package and do different test.
+
+Questions to ask before running anova of any kind:
+
+1) What kind of sums of squares test does this call do? (I, II, II)
+
+-   **Type I SS:** the model terms are tested **in the order you enter
+    them**
+
+    -   aov(y \~ A + B + A:B, data=df)
+
+        -   **A**: test A vs the intercept-only model
+
+        -   **B**: test B **after accounting for A**
+
+        -   **A:B**: test interaction **after accounting for A and B**
+
+        -   Swapping the order can give different p-values
+
+-   **Type II SS**: tests each main effect after the other main effects
+    (but typically not after interactions).
+
+-   **Type III SS**: tests each term after all other terms (including
+    interactions).
